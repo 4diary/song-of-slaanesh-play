@@ -1,4 +1,3 @@
-
 name: Deploy Song of Slaanesh
 
 on:
@@ -23,43 +22,183 @@ concurrency:
 jobs:
   deploy:
     runs-on: ubuntu-latest
-
+    timeout-minutes: 25
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
-
     steps:
-      - name: Download PLAY archive
+      - name: Download hosted WEB archive
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
-          mkdir -p download extracted site
-          gh release download "$TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --pattern "*_PLAY.zip" \
-            --dir download
+          mkdir -p download
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "*_WEB_PLAY.zip" --dir download
 
-      - name: Prepare website
+      - name: Prepare and validate website
+        id: prepare
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
-          unzip -q download/*_PLAY.zip -d extracted
-          PLAY_FILE=$(find extracted -type f -iname "PLAY.html" -print -quit)
-          if [ -z "$PLAY_FILE" ]; then
-            echo "PLAY.html not found"
-            exit 1
-          fi
-          cp -a "$(dirname "$PLAY_FILE")/." site/
-          mv site/$(basename "$PLAY_FILE") site/index.html
-          touch site/.nojekyll
+          python3 - <<'PYTHON'
+          import hashlib, html, json, os, pathlib, re, shutil, zipfile
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          run = os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
+          if not re.fullmatch(r"[A-Za-z0-9._-]+", tag) or not re.fullmatch(r"[0-9]+-[0-9]+", run):
+              raise SystemExit("Unsupported release tag/run")
+          archives = list(Path("download").glob("*_WEB_PLAY.zip"))
+          if len(archives) != 1:
+              raise SystemExit("Exactly one *_WEB_PLAY.zip is required")
+          archive = archives[0]
+          sha = hashlib.file_digest(archive.open("rb"), "sha256").hexdigest()
+          key = sha[:16]
+          out = Path("site")
+          out.mkdir(exist_ok=True)
+          bundle = out / "builds" / key
+          bundle.mkdir(parents=True, exist_ok=True)
+          required = {
+              "PLAY.html", "index.js", "index.wasm", "index.pck", "index.png",
+              "index.audio.worklet.js", "index.audio.position.worklet.js", "intro.webm"
+          }
+          with zipfile.ZipFile(archive) as z:
+              names = z.namelist()
+              if len(names) != len(set(names)) or not required.issubset(names):
+                  raise SystemExit("Not a split Godot Web export or duplicate entries")
+              for name in names:
+                  p = pathlib.PurePosixPath(name)
+                  if p.is_absolute() or ".." in p.parts or "\\" in name:
+                      raise SystemExit("Unsafe ZIP entry")
+              if z.getinfo("PLAY.html").file_size > 1024 * 1024:
+                  raise SystemExit("PLAY.html is not the split Web version")
+              page = z.read("PLAY.html").decode("utf-8")
+              if "data:application/wasm;base64" in page or 'src="index.js"' not in page:
+                  raise SystemExit("Autonomous HTML or unsupported Web shell")
+              for member in names:
+                  if member == "PLAY.html" or member.endswith("/"):
+                      continue
+                  target = (out if member.startswith("licenses/") else bundle) / member
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  with z.open(member) as src, target.open("wb") as dst:
+                      shutil.copyfileobj(src, dst)
+          # Keep the HTML at the same site directory (no change of save origin/directory).
+          # All resources resolve into an archive-specific, immutable path via <base>.
+          if page.count("<head>") != 1 or "<base" in page:
+              raise SystemExit("Unsupported HTML head")
+          page = page.replace("<head>", f'<head>\n<base href="./builds/{key}/">\n<meta name="song-release" content="{html.escape(tag)}">\n<meta name="song-deployment" content="{run}">', 1)
+          # Show loading stage and actual bytes/progress instead of unlabelled black screen.
+          css = """<style>
+          #deploy-progress-text {position:absolute;left:6%;right:6%;bottom:16%;text-align:center;color:#f4d5e1;font:18px Georgia,serif;z-index:3}
+          #status-progress {accent-color:#e18ab0;width:70%;left:15%;right:15%;height:12px;bottom:11%}
+          #deploy-progress-text[hidden]{display:none}
+          </style>"""
+          page = page.replace("</head>", css + "\n</head>", 1)
+          needle = '<progress id="status-progress"></progress>'
+          if page.count(needle) != 1:
+              raise SystemExit("Progress bar not found")
+          label = f'<div id="deploy-progress-text" role="status" hidden>Загрузка игры… / Loading game…<br>{html.escape(tag)}</div>'
+          page = page.replace(needle, needle + label)
+          needle = "statusProgress.style.display = mode === 'progress' ? 'block' : 'none';"
+          if page.count(needle) != 1:
+              raise SystemExit("Unsupported loading shell")
+          page = page.replace(needle, needle + "\n\t\tdocument.getElementById('deploy-progress-text').hidden = mode !== 'progress';")
+          needle = "statusProgress.max = total;"
+          if page.count(needle) != 1:
+              raise SystemExit("Unsupported onProgress")
+          page = page.replace(needle, needle + """
+                          const p = Math.min(100, Math.floor(current / total * 100));
+                          const mb = (current / 1048576).toFixed(1);
+                          const all = (total / 1048576).toFixed(1);
+                          document.getElementById('deploy-progress-text').textContent =
+                              p < 100 ? `Загрузка / Loading: ${p}% · ${mb} / ${all} MiB` : 'Запуск игры… / Starting game…';
+          """)
+          direct = f"play-{run}.html"
+          (out / "index.html").write_text(page, encoding="utf-8")
+          (out / direct).write_text(page, encoding="utf-8")
+          (out / ".nojekyll").touch()
+          proof = {
+              "tag": tag, "run": run, "archive_sha256": sha, "direct": direct,
+              "resources": {name: (bundle/name).stat().st_size for name in sorted(required - {"PLAY.html"})},
+              "asset_path": f"builds/{key}/"
+          }
+          proof_name = f"deployment-{run}.json"
+          (out / proof_name).write_text(json.dumps(proof, sort_keys=True), encoding="utf-8")
+          (out / "deployment.json").write_text(json.dumps(proof, sort_keys=True), encoding="utf-8")
+          print(f"Release: {tag}\nArchive SHA256: {sha}\nHTML: {len(page.encode())} bytes\nDirect test: {direct}\nProof: {proof_name}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"direct={direct}\nproof={proof_name}\nasset_path={proof['asset_path']}\n")
+          PYTHON
 
       - name: Configure Pages
         uses: actions/configure-pages@v5
 
       - name: Upload website
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v4
         with:
           path: site
 
       - name: Publish website
         id: deployment
         uses: actions/deploy-pages@v4
+
+      - name: Verify public deployment
+        env:
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+          PROOF: ${{ steps.prepare.outputs.proof }}
+        run: |
+          python3 - <<'PYTHON'
+          import json, os, time, urllib.request, urllib.parse
+          from pathlib import Path
+          base = os.environ["PAGE_URL"].rstrip("/") + "/"
+          name = os.environ["PROOF"]
+          local = json.loads((Path("site") / name).read_text())
+          # No auth: these requests exercise the public CDN.
+          def read(relative, cap=1024*1024):
+              req = urllib.request.Request(urllib.parse.urljoin(base, relative), headers={"Cache-Control":"no-cache","User-Agent":"SongOfSlaanesh-Deploy-Check"})
+              with urllib.request.urlopen(req,timeout=20) as r:
+                  return r.read(cap+1)
+          def check():
+              remote=json.loads(read(name).decode())
+              if remote != local:
+                  raise ValueError("Deployment manifest differs")
+              expected=(Path("site")/local["direct"]).read_bytes()
+              if read(local["direct"]) != expected:
+                  raise ValueError("Published direct HTML differs")
+              for resource, size in local["resources"].items():
+                  req=urllib.request.Request(urllib.parse.urljoin(base,local["asset_path"]+resource),method="HEAD",headers={"Accept-Encoding":"identity"})
+                  with urllib.request.urlopen(req,timeout=20) as r:
+                      matched = (r.status == 200 and r.headers.get("Content-Encoding","identity") == "identity" and int(r.headers.get("Content-Length",-1)) == size)
+                  if not matched:
+                      req=urllib.request.Request(urllib.parse.urljoin(base,local["asset_path"]+resource),headers={"Range":"bytes=0-0","Accept-Encoding":"identity"})
+                      with urllib.request.urlopen(req,timeout=20) as r:
+                          matched = (r.status == 206 and r.headers.get("Content-Range") == f"bytes 0-0/{size}") or (r.status == 200 and r.headers.get("Content-Encoding","identity") == "identity" and int(r.headers.get("Content-Length",-1)) == size)
+                      if not matched:
+                          raise ValueError(f"Wrong resource size: {resource}")
+              return True
+          print("Direct URL:", base+local["direct"],flush=True)
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              f.write(f"## Deployment verification\n- Test URL: {base+local['direct']}\n- Release: {local['tag']}\n- SHA256: {local['archive_sha256']}\n")
+          for attempt in range(1, 25):
+              try:
+                  check()
+                  print("Public manifest, HTML and resource sizes match the deployed artefact.",flush=True)
+                  break
+              except Exception as exc:
+                  print(f"Attempt {attempt}/24: {exc}",flush=True)
+                  if attempt == 24:
+                      raise SystemExit("::error::Pages returned no matching public deployment. Check propagation; do not rebuild the game.")
+                  time.sleep(30)
+          try:
+              if read("") != (Path("site")/"index.html").read_bytes():
+                  root_status = "Permanent URL still serves a stale page; use the direct URL until the CDN updates."
+                  print("::warning::"+root_status)
+              else:
+                  root_status = "Permanent URL matches."
+                  print(root_status,flush=True)
+          except Exception as exc:
+              root_status = f"Permanent URL could not be verified: {exc}"
+              print("::warning::"+root_status)
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              f.write(f"\n**Public deployment check passed.**\n\n{root_status}\n")
+          PYTHON
