@@ -1,0 +1,65 @@
+
+name: Deploy Song of Slaanesh
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Download PLAY archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          mkdir -p download extracted site
+          gh release download "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "*_PLAY.zip" \
+            --dir download
+
+      - name: Prepare website
+        run: |
+          unzip -q download/*_PLAY.zip -d extracted
+          PLAY_FILE=$(find extracted -type f -iname "PLAY.html" -print -quit)
+          if [ -z "$PLAY_FILE" ]; then
+            echo "PLAY.html not found"
+            exit 1
+          fi
+          cp -a "$(dirname "$PLAY_FILE")/." site/
+          mv site/$(basename "$PLAY_FILE") site/index.html
+          touch site/.nojekyll
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload website
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - name: Publish website
+        id: deployment
+        uses: actions/deploy-pages@v4
